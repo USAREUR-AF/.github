@@ -27,6 +27,8 @@ name: verified-commits
 
 on:
   pull_request_target:
+    # `edited` covers a change of base branch, which changes the commits judged.
+    types: [opened, synchronize, reopened, edited]
   merge_group:
 
 permissions:
@@ -107,8 +109,11 @@ jobs:
               i=$((i + 1))
             done < "${f}"
             q+=" } }"
+            # The commit id comes from the list, by the query alias: a commit
+            # GitHub does not know comes back as null and counts as unsigned.
             gh api graphql -f query="${q}" \
-              -q '.data.repository[] | [.oid[0:12], ((.signature.isValid // false) | tostring), ((.signature.state // "UNSIGNED") | ascii_downcase)] | @tsv' \
+              -q '.data.repository | to_entries[] | [(.key | ltrimstr("c")), ((.value.signature.isValid // false) | tostring), ((.value.signature.state // "UNSIGNED") | ascii_downcase)] | @tsv' \
+              | awk -F'\t' -v OFS='\t' 'NR == FNR { sha[NR - 1] = substr($0, 1, 12); next } { $1 = sha[$1]; print }' "${f}" - \
               >> commits.tsv
           done
           total=$(wc -l < commits.tsv | tr -d ' ')
