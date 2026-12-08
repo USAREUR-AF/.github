@@ -16,7 +16,8 @@ name: verified-commits
 # pull_request_target runs this file as it is on main, with a token that can
 # comment, and without waiting for a maintainer to approve a first-time
 # contributor's workflow runs. The pull request's code is never checked out,
-# built or run: the check reads commit metadata from the API.
+# built or run: the check fetches commit objects only, lists the commits with
+# git, and reads each one's signature verification from the API.
 #
 # Fix a refusal: set up commit signing once
 #   https://docs.github.com/en/authentication/managing-commit-signature-verification
@@ -41,7 +42,7 @@ jobs:
   verified-commits:
     name: every commit is signed and verified
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Read the verification of every commit in the pull request
         if: github.event_name == 'pull_request_target'
@@ -50,18 +51,71 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The base branch as it is now (pull_request_target runs from it); the
+          # event's base sha can be older when the base branch has moved on.
+          BRANCH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           MARK='<!-- verified-commits -->'
           LABEL='needs-signed-commits'
           GUIDE='https://github.com/USAREUR-AF/goatcore/blob/main/CONTRIBUTING.md#commits'
 
+          # The commits are listed by git, base..head: the pull request commits
+          # API returns at most 250, so a larger pull request (an upstream sync)
+          # would be judged on part of its commits. The fetch takes commit
+          # objects only, into a repository with no working tree: nothing from
+          # the pull request is checked out or run.
+          git init -q commits
+          auth=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
+          git -C commits -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --no-tags --filter=tree:0 "https://github.com/${REPO}.git" "${HEAD_SHA}" "${BASE_SHA}" "${BRANCH_SHA}"
+
+          # A pull request that merges an upstream release into a fork is judged
+          # on the commits it adds over the upstream tag it brings in: commits
+          # upstream authors wrote are not the fork's to sign. A repository opts
+          # in by carrying the leak gate's picker, .github/leak-gate/upstream-base.sh,
+          # on its base branch (the NetBird fork). The picker is read from the
+          # base branch through the API, never from the pull request, and picks
+          # only a commit a tag fetched from upstream points at; when it cannot
+          # decide it exits non-zero and the check fails. Every other pull
+          # request is judged on every commit it adds over its base branch.
+          scope=("^${BASE_SHA}" "^${BRANCH_SHA}")
+          if gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/${REPO}/contents/.github/leak-gate/upstream-base.sh?ref=${BRANCH_SHA}" \
+            > upstream-base.sh 2>/dev/null; then
+            picked=$(cd commits && bash ../upstream-base.sh "${BRANCH_SHA}" "${HEAD_SHA}")
+            if [ "${picked}" != "${BRANCH_SHA}" ]; then
+              scope+=("^${picked}")
+            fi
+          fi
+          git -C commits rev-list "${HEAD_SHA}" "${scope[@]}" > shas.txt
+
           # Only the commit id, the verdict and GitHub's reason are used. Names
           # and messages are the author's text and are never printed or posted.
-          gh api --paginate "repos/${REPO}/pulls/${PR}/commits?per_page=100" \
-            -q '.[] | [.sha[0:12], (.commit.verification.verified|tostring), .commit.verification.reason] | @tsv' \
-            > commits.tsv
+          # GraphQL reads 100 commits a query; the reason is GitHub's signature
+          # state in the REST spelling (valid, unsigned, unknown_key, ...).
+          : > commits.tsv
+          split -l 100 shas.txt batch.
+          for f in batch.*; do
+            [ -e "${f}" ] || continue
+            q="query { repository(owner: \"${REPO%/*}\", name: \"${REPO#*/}\") {"
+            i=0
+            while read -r sha; do
+              q+=" c${i}: object(oid: \"${sha}\") { ... on Commit { oid signature { isValid state } } }"
+              i=$((i + 1))
+            done < "${f}"
+            q+=" } }"
+            gh api graphql -f query="${q}" \
+              -q '.data.repository[] | [.oid[0:12], ((.signature.isValid // false) | tostring), ((.signature.state // "UNSIGNED") | ascii_downcase)] | @tsv' \
+              >> commits.tsv
+          done
           total=$(wc -l < commits.tsv | tr -d ' ')
+          if [ "${total}" -ne "$(wc -l < shas.txt | tr -d ' ')" ]; then
+            echo "::error::GitHub returned the verification of ${total} of $(wc -l < shas.txt | tr -d ' ') commits"
+            exit 1
+          fi
           bad=$(awk -F'\t' '$2 != "true"' commits.tsv | wc -l | tr -d ' ')
 
           comment_id=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments?per_page=100" \
